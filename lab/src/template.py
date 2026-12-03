@@ -23,6 +23,7 @@ from lakehouse_engine import (
     DeterministicMrlEmbedder,
     DirectPathTableReader,
     LocalIcebergCatalog,
+    bucket_transform,
     compute_chunk_hash,
 )
 
@@ -353,12 +354,34 @@ def run_partition_pruning_drill(warehouse_dir: Optional[Path] = None) -> Dict[st
     append each document's chunks into separate data files by depot/region, and verify
     `explain_pruning(region_prefix='HN', depot_id='HN-CG')` skips non-matching files (`files_pruned >= 2`).
     """
-    _ = warehouse_dir
+    partition_spec = {"depot_buckets": 4, "region_truncate": 2}
+    base_dir = _resolve_dir(warehouse_dir, "m5")
+    catalog = LocalIcebergCatalog(base_dir)
+    table = catalog.create_table(
+        "logix.policy_chunks_partitioned", format_version=2, partition_spec=partition_spec
+    )
+
+    # One append per depot -> one data file per depot, each with its own partition summary.
+    chunks_by_depot: Dict[str, List[Dict[str, Any]]] = {}
+    for chunk in _load_chunks("logix_corpus_v1.json"):
+        chunks_by_depot.setdefault(str(chunk["depot_id"]), []).append(chunk)
+    for depot_chunks in chunks_by_depot.values():
+        table.append_rows(depot_chunks)
+
+    plan = table.explain_pruning(region_prefix="HN", depot_id="HN-CG")
+    region_plan = table.explain_pruning(region_prefix="HN")  # truncate(2, region) only
     return {
-        "total_files": 0,
-        "files_scanned": 0,
-        "files_pruned": 0,
-        "matched_chunk_ids": [],
+        "total_files": plan["total_files"],
+        "files_scanned": plan["files_scanned"],
+        "files_pruned": plan["files_pruned"],
+        "matched_chunk_ids": sorted(str(r["chunk_id"]) for r in plan["matched_rows"]),
+        # Extra evidence (not graded): bucket of each depot and the region-only plan.
+        "depot_buckets": {
+            depot: bucket_transform(depot, partition_spec["depot_buckets"]) for depot in chunks_by_depot
+        },
+        "region_hn_files_scanned": region_plan["files_scanned"],
+        "region_hn_files_pruned": region_plan["files_pruned"],
+        "region_hn_matched_chunk_ids": sorted(str(r["chunk_id"]) for r in region_plan["matched_rows"]),
     }
 
 
