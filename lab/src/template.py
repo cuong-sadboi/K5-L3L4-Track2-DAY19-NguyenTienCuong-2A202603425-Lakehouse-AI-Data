@@ -52,6 +52,11 @@ def _chunk_text(rows: List[Dict[str, Any]], chunk_id: str) -> str:
     return next((str(r["text"]) for r in rows if r.get("chunk_id") == chunk_id), "")
 
 
+def _chunk_ids(rows: List[Dict[str, Any]]) -> set:
+    """Set of chunk_id values present in `rows`."""
+    return {str(r.get("chunk_id")) for r in rows}
+
+
 # =============================================================================
 # MILESTONE 1 (Core · 25m — Primary Grading Proof): Time-Travel Proof & Run Manifest
 # =============================================================================
@@ -175,15 +180,50 @@ def run_delete_but_still_there_drill(warehouse_dir: Optional[Path] = None) -> Di
            (`prior_snapshot_readable_after_expire == False`), and verify `recall_file.exists()` is STILL True!
         6. Call `table.remove_orphan_files()` -> verify `physical_file_exists_after_orphan_cleanup == False`.
     """
-    _ = warehouse_dir
+    recalled_id = "CHUNK-RECALL-01"
+    base_dir = _resolve_dir(warehouse_dir, "m3")
+    catalog = LocalIcebergCatalog(base_dir)
+    table = catalog.create_table("logix.policy_chunks", format_version=2)
+    snap_v1, _ = table.append_rows(_load_chunks("logix_corpus_v1.json"))
+    # Own commit -> the recalled chunk lives alone in its own immutable data file. If it shared a
+    # file with v1 rows, the delete would only add a position-delete file and the bytes would stay.
+    snap_before_delete, recall_file = table.append_rows(_load_chunks("logix_recalled_chunk.json"))
+
+    # Phase 1 - logical DELETE: a new snapshot hides the chunk; history and the file remain.
+    snap_after_delete = table.logical_delete([recalled_id])
+    present_in_latest = recalled_id in _chunk_ids(table.read_rows())
+    present_in_prior_snapshot = recalled_id in _chunk_ids(table.read_rows(snapshot_id=snap_before_delete))
+    physical_file_exists_after_delete = recall_file.exists()
+
+    # Phase 2 - expire: old snapshots leave the metadata, so the catalog API cannot reach them.
+    expired_snapshot_ids = table.expire_snapshots(keep_last=1)
+    try:
+        table.read_rows(snapshot_id=snap_before_delete)
+        prior_snapshot_readable_after_expire = True
+    except KeyError:
+        prior_snapshot_readable_after_expire = False
+    physical_file_exists_after_expire_before_orphan = recall_file.exists()
+
+    # Phase 3 - orphan cleanup: files no live snapshot references are physically unlinked.
+    removed_orphan_files = table.remove_orphan_files()
+    physical_file_exists_after_orphan_cleanup = recall_file.exists()
+
+    recall_data_file = recall_file.relative_to(table.table_dir).as_posix()
     return {
-        "present_in_latest": True,
-        "present_in_prior_snapshot": False,
-        "physical_file_exists_after_delete": False,
-        "prior_snapshot_readable_after_expire": True,
-        "physical_file_exists_after_expire_before_orphan": False,
-        "physical_file_exists_after_orphan_cleanup": True,
-        "removed_orphan_files": [],
+        "present_in_latest": present_in_latest,
+        "present_in_prior_snapshot": present_in_prior_snapshot,
+        "physical_file_exists_after_delete": physical_file_exists_after_delete,
+        "prior_snapshot_readable_after_expire": prior_snapshot_readable_after_expire,
+        "physical_file_exists_after_expire_before_orphan": physical_file_exists_after_expire_before_orphan,
+        "physical_file_exists_after_orphan_cleanup": physical_file_exists_after_orphan_cleanup,
+        "removed_orphan_files": removed_orphan_files,
+        # Extra evidence (not graded): snapshot lineage and which file was purged.
+        "snap_v1": snap_v1,
+        "snap_before_delete": snap_before_delete,
+        "snap_after_delete": snap_after_delete,
+        "expired_snapshot_ids": expired_snapshot_ids,
+        "recall_data_file": recall_data_file,
+        "recall_file_removed_by_cleanup": recall_data_file in removed_orphan_files,
     }
 
 
