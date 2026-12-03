@@ -30,6 +30,29 @@ RAW_DATA_DIR = Path(__file__).resolve().parent.parent / "raw-data"
 
 
 # =============================================================================
+# Shared helpers
+# =============================================================================
+def _load_chunks(filename: str) -> List[Dict[str, Any]]:
+    """Load a raw-data corpus file and attach the canonical content hash to every chunk."""
+    chunks = json.loads((RAW_DATA_DIR / filename).read_text(encoding="utf-8"))
+    for chunk in chunks:
+        chunk["chunk_hash"] = compute_chunk_hash(chunk["text"])
+    return chunks
+
+
+def _resolve_dir(warehouse_dir: Optional[Path], tag: str) -> Path:
+    """Use the caller's warehouse directory, or a fresh temporary one when none is given."""
+    if warehouse_dir is not None:
+        return Path(warehouse_dir)
+    return Path(tempfile.mkdtemp(prefix=f"lab19_{tag}_"))
+
+
+def _chunk_text(rows: List[Dict[str, Any]], chunk_id: str) -> str:
+    """Text of `chunk_id` among `rows` ('' when the chunk is absent)."""
+    return next((str(r["text"]) for r in rows if r.get("chunk_id") == chunk_id), "")
+
+
+# =============================================================================
 # MILESTONE 1 (Core · 25m — Primary Grading Proof): Time-Travel Proof & Run Manifest
 # =============================================================================
 def build_run_manifest(
@@ -44,8 +67,15 @@ def build_run_manifest(
     """TODO 1: Construct the reproducibility contract JSON object pinning
     snapshot_id alongside model_id, dimension, prompt_version, and index_version.
     """
-    _ = (run_id, table_name, snapshot_id, model_id, dimension, prompt_version, index_version)
-    return {}
+    return {
+        "run_id": str(run_id),
+        "table": str(table_name),
+        "snapshot_id": int(snapshot_id),  # int, so it matches snapshot-id in table metadata
+        "model_id": str(model_id),
+        "dimension": int(dimension),
+        "prompt_version": str(prompt_version),
+        "index_version": str(index_version),
+    }
 
 
 def run_time_travel_proof(warehouse_dir: Optional[Path] = None) -> Dict[str, Any]:
@@ -72,16 +102,34 @@ def run_time_travel_proof(warehouse_dir: Optional[Path] = None) -> Dict[str, Any
         - historical_chunk_hashes: List[str]
         - read_did_not_rollback: bool
     """
-    _ = warehouse_dir
+    base_dir = _resolve_dir(warehouse_dir, "m1")
+    catalog = LocalIcebergCatalog(base_dir)
+    table = catalog.create_table("logix.policy_chunks", format_version=2)
+
+    # Yesterday's index was built on corpus v1 -> pin that snapshot in the run manifest on disk.
+    snap_v1, _ = table.append_rows(_load_chunks("logix_corpus_v1.json"))
+    manifest = build_run_manifest("run-20261202-1610-001", "logix.policy_chunks", snap_v1)
+    manifest_path = base_dir / "run_manifest.json"
+    manifest_path.write_text(json.dumps(manifest, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    # Policy update: POL-COD-01 goes from 1.5% to 2.0% in a new snapshot.
+    snap_v2 = table.replace_rows_by_key(_load_chunks("logix_corpus_v2_update.json"), key_field="chunk_id")
+
+    # Time travel: trust only the manifest read back from disk, then read the pinned snapshot.
+    loaded_manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    historical_rows = table.read_rows(snapshot_id=loaded_manifest["snapshot_id"])
+    latest_rows = table.read_rows()
+    current_snapshot = table.current_snapshot_id  # a read must not move the table pointer
+
     return {
-        "manifest_path": "",
-        "snap_v1": 0,
-        "snap_v2": 0,
-        "current_snapshot_after_time_travel": -1,
-        "historical_cod_text": "",
-        "latest_cod_text": "",
-        "historical_chunk_hashes": [],
-        "read_did_not_rollback": False,
+        "manifest_path": str(manifest_path),
+        "snap_v1": snap_v1,
+        "snap_v2": snap_v2,
+        "current_snapshot_after_time_travel": current_snapshot,
+        "historical_cod_text": _chunk_text(historical_rows, "CHUNK-COD-01A"),
+        "latest_cod_text": _chunk_text(latest_rows, "CHUNK-COD-01A"),
+        "historical_chunk_hashes": [str(r["chunk_hash"]) for r in historical_rows],
+        "read_did_not_rollback": current_snapshot == snap_v2,
     }
 
 
