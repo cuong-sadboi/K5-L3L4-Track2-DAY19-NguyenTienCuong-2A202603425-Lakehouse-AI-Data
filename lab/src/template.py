@@ -151,12 +151,47 @@ def run_direct_vs_catalog_drill(warehouse_dir: Optional[Path] = None) -> Dict[st
         - catalog_count_after_write: int
         - catalog_snapshot_advanced: bool
     """
-    _ = warehouse_dir
+    base_dir = _resolve_dir(warehouse_dir, "m2")
+    catalog = LocalIcebergCatalog(base_dir)
+    table = catalog.create_table("logix.policy_chunks", format_version=2)
+    snap_before, _ = table.append_rows(_load_chunks("logix_corpus_v1.json"))
+
+    # Direct path: open the metadata file of the last commit without going through the catalog.
+    # Must be created AFTER the append, otherwise it pins v1.metadata.json (no snapshot, 0 rows).
+    direct_reader = DirectPathTableReader(table.metadata_path)
+    direct_rows = direct_reader.read_rows()
+    try:
+        direct_reader.write_rows([{"chunk_id": "CHUNK-DIRECT-01", "text": "direct path write attempt"}])
+        direct_write_blocked = False
+    except PermissionError:
+        direct_write_blocked = True
+
+    # Catalog: resolve the table by name and commit one more chunk (CAS swap of catalog.json).
+    cat_table = catalog.load_table("logix.policy_chunks")
+    extra_chunk = {
+        "doc_id": "POL-RET-05",
+        "doc_version": 1,
+        "team": "support",
+        "depot_id": "HN-CG",
+        "region": "HN-NORTH",
+        "parser_version": "md-parser-1.0",
+        "chunker_version": "fixed-512-v1",
+        "chunk_id": "CHUNK-RET-05A",
+        "text": "Chinh sach hoan hang LogiX-VN: Shop gui yeu cau hoan trong 7 ngay ke tu lan giao that bai.",
+    }
+    extra_chunk["chunk_hash"] = compute_chunk_hash(extra_chunk["text"])
+    snap_after, _ = cat_table.append_rows([extra_chunk])
+    after_rows = cat_table.read_rows()
+
     return {
-        "direct_read_count": 0,
-        "direct_write_blocked": False,
-        "catalog_count_after_write": 0,
-        "catalog_snapshot_advanced": False,
+        "direct_read_count": len(direct_rows),
+        "direct_write_blocked": direct_write_blocked,
+        "catalog_count_after_write": len(after_rows),
+        "catalog_snapshot_advanced": snap_after > snap_before and cat_table.current_snapshot_id == snap_after,
+        # Extra evidence (not graded): the direct reader stays pinned to the old metadata file.
+        "snap_before": snap_before,
+        "snap_after": snap_after,
+        "direct_read_count_after_catalog_write": len(direct_reader.read_rows()),
     }
 
 
